@@ -9,7 +9,7 @@ services:
     plan: free                 # free plan: no disk, accounts are lost on restart (see server/README.txt)
     buildCommand: npm install  # no packages are needed, this just finishes quickly
     startCommand: node server.js
-    healthCheckPath: /friends  # answers 401 without a token, which still means "up"
+    healthCheckPath: /health   # always answers 200 (401 on /friends would fail the check)
     envVars:
       - key: NODE_VERSION
         value: "20"
