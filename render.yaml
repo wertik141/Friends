@@ -1,0 +1,15 @@
+# Render Blueprint for the Wi-Fy friends server.
+# Dashboard: New -> Blueprint -> pick the repository that contains this file.
+# The server code lives in the "server" folder, so rootDir points there.
+services:
+  - type: web
+    name: wify-friends
+    runtime: node
+    rootDir: server
+    plan: free                 # free plan: no disk, accounts are lost on restart (see server/README.txt)
+    buildCommand: npm install  # no packages are needed, this just finishes quickly
+    startCommand: node server.js
+    healthCheckPath: /friends  # answers 401 without a token, which still means "up"
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
