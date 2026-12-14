@@ -1,19 +1,22 @@
 
-'use strict';
-
 // ==========================================
-// NoX Friends Server
+// NoX Friends — Server + Telegram Bot
 // Node.js 18+
-// Render compatible - no external packages
+// Без дополнительных npm-пакетов
 // ==========================================
 
 const http = require('http');
-const https = require('https');
 const fs = require('fs');
 const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT) || 3000;
 const DB_FILE = process.env.DB_FILE || __dirname + '/data.json';
+
+const TG_TOKEN = process.env.TG_TOKEN || '';
+const TG_CHAT_ID = process.env.TG_CHAT_ID || '';
+const TG_API = process.env.TG_API || 'https://api.telegram.org';
+const TG_WEBHOOK_SECRET = process.env.TG_WEBHOOK_SECRET || '';
+const BOT_IMAGE = process.env.BOT_IMAGE || '';
 
 const ONLINE_MS = 90 * 1000;
 const NICK = /^[A-Za-z0-9_]{3,16}$/;
@@ -28,7 +31,7 @@ try {
   const loaded = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
   db.users = Object.assign(Object.create(null), loaded.users || {});
 } catch (e) {
-  console.log('Creating new database');
+  console.log('Database will be created on first save.');
 }
 
 let saveTimer = null;
@@ -39,30 +42,30 @@ function save() {
   saveTimer = setTimeout(() => {
     saveTimer = null;
 
-    fs.writeFile(DB_FILE, JSON.stringify(db), (err) => {
+    fs.writeFile(DB_FILE, JSON.stringify(db), err => {
       if (err) console.error('Database save error:', err.message);
     });
   }, 1000);
 }
 
 function hashPass(pass, salt) {
-  return crypto.createHash('sha256')
+  return crypto
+    .createHash('sha256')
     .update(salt + pass)
     .digest('hex');
 }
 
 function send(res, code, obj) {
-  if (res.writableEnded) return;
-
   res.writeHead(code, {
-    'Content-Type': 'application/json; charset=utf-8'
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
   });
 
   res.end(JSON.stringify(obj));
 }
 
 function readBody(req) {
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     let data = '';
     let tooLarge = false;
 
@@ -84,7 +87,7 @@ function readBody(req) {
 
       try {
         resolve(JSON.parse(data || '{}'));
-      } catch {
+      } catch (e) {
         resolve({});
       }
     });
@@ -97,36 +100,369 @@ function nickByToken(token) {
   if (!token) return null;
 
   for (const nick of Object.keys(db.users)) {
-    if (db.users[nick].token === token) return nick;
+    if (db.users[nick].token === token) {
+      return nick;
+    }
   }
 
   return null;
 }
 
-function ensureLists(u) {
-  u.friends = u.friends || [];
-  u.incoming = u.incoming || [];
-  u.outgoing = u.outgoing || [];
+function ensureLists(user) {
+  user.friends = user.friends || [];
+  user.incoming = user.incoming || [];
+  user.outgoing = user.outgoing || [];
 
-  return u;
+  return user;
 }
 
 const without = (list, nick) =>
   list.filter(n => n !== nick);
 
 // ==========================================
-// TELEGRAM CONFIGURATION
+// TELEGRAM API
 // ==========================================
 
-const TG_TOKEN = process.env.TG_TOKEN || '';
-const TG_CHAT_ID = process.env.TG_CHAT_ID || '';
-const TG_API = process.env.TG_API || 'https://api.telegram.org';
-const TG_WEBHOOK_SECRET = process.env.TG_WEBHOOK_SECRET || '';
+function telegramRequest(method, data) {
+  return new Promise(resolve => {
+    if (!TG_TOKEN) {
+      return resolve({
+        ok: false,
+        description: 'TG_TOKEN is missing'
+      });
+    }
+
+    let url;
+
+    try {
+      url = new URL(
+        '/bot' + TG_TOKEN + '/' + method,
+        TG_API
+      );
+    } catch (e) {
+      return resolve({ ok: false });
+    }
+
+    const body = JSON.stringify(data);
+
+    const lib = url.protocol === 'https:'
+      ? require('https')
+      : require('http');
+
+    const request = lib.request(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body)
+      }
+    }, response => {
+      let result = '';
+
+      response.on('data', chunk => {
+        result += chunk;
+      });
+
+      response.on('end', () => {
+        try {
+          resolve(JSON.parse(result));
+        } catch (e) {
+          resolve({ ok: false });
+        }
+      });
+    });
+
+    request.on('error', err => {
+      console.error('Telegram API error:', err.message);
+      resolve({ ok: false });
+    });
+
+    request.setTimeout(10000, () => {
+      request.destroy();
+    });
+
+    request.end(body);
+  });
+}
+
+async function sendTelegram(text) {
+  if (!TG_CHAT_ID) return false;
+
+  const result = await telegramRequest('sendMessage', {
+    chat_id: TG_CHAT_ID,
+    text: String(text).slice(0, 4000)
+  });
+
+  if (!result.ok) {
+    console.error(
+      'Telegram sendMessage failed:',
+      result.description || 'Unknown error'
+    );
+  }
+
+  return result.ok === true;
+}
+
+function escapeHtml(value) {
+  return String(value || '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[ch]);
+}
+
+// ==========================================
+// TELEGRAM BOT MENU
+// ==========================================
+
+const userStates = new Map();
+const processedUpdates = new Set();
+
+function mainMenuKeyboard() {
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: '🛠 Написать в поддержку',
+          callback_data: 'support'
+        }
+      ],
+      [
+        {
+          text: '💡 Предложить идею',
+          callback_data: 'idea'
+        }
+      ]
+    ]
+  };
+}
+
+async function botStart(chatId, firstName) {
+  const caption =
+    '🌌 <b>Добро пожаловать в NoX Friends!</b>\n\n' +
+    'Привет, ' + escapeHtml(firstName || 'друг') + '!\n\n' +
+    'Здесь ты можешь обратиться в поддержку ' +
+    'или предложить новую функцию для NoX.\n\n' +
+    'Выбери нужный раздел ниже 👇';
+
+  const keyboard = mainMenuKeyboard();
+
+  // Если задана ссылка на картинку — отправляем фото.
+  if (BOT_IMAGE) {
+    const photo = await telegramRequest('sendPhoto', {
+      chat_id: chatId,
+      photo: BOT_IMAGE,
+      caption,
+      parse_mode: 'HTML',
+      reply_markup: keyboard
+    });
+
+    if (photo.ok) return true;
+
+    console.error(
+      'Photo error, using text menu:',
+      photo.description || 'Unknown error'
+    );
+  }
+
+  // Если картинки нет или Telegram её не принял,
+  // меню всё равно отправляется.
+  const message = await telegramRequest('sendMessage', {
+    chat_id: chatId,
+    text: caption,
+    parse_mode: 'HTML',
+    reply_markup: keyboard
+  });
+
+  return message.ok === true;
+}
+
+// ==========================================
+// BOT UPDATE HANDLER
+// ==========================================
+
+async function handleBotUpdate(update) {
+  if (!update || typeof update !== 'object') return;
+
+  // Обработка нажатий на inline-кнопки.
+  if (update.callback_query) {
+    const query = update.callback_query;
+    const chat = query.message && query.message.chat;
+
+    const chatId = chat && chat.id;
+    const userId = query.from && query.from.id;
+    const action = query.data;
+
+    await telegramRequest('answerCallbackQuery', {
+      callback_query_id: query.id
+    });
+
+    if (!chatId || !userId || chat.type !== 'private') {
+      return;
+    }
+
+    // Возврат в меню.
+    if (action === 'back') {
+      userStates.delete(userId);
+
+      await botStart(
+        chatId,
+        query.from.first_name
+      );
+
+      return;
+    }
+
+    // Поддержка или предложение идеи.
+    if (action === 'support' || action === 'idea') {
+      userStates.set(userId, action);
+
+      const prompt = action === 'support'
+        ? '🛠 <b>Поддержка NoX</b>\n\n' +
+          'Опиши проблему одним сообщением. ' +
+          'Мы получим обращение и проверим его.'
+        : '💡 <b>Предложить идею</b>\n\n' +
+          'Напиши, какую функцию или улучшение ' +
+          'ты хотел бы увидеть в NoX Friends.';
+
+      await telegramRequest('sendMessage', {
+        chat_id: chatId,
+        text: prompt,
+        parse_mode: 'HTML',
+        reply_markup: {
+          force_reply: true,
+          input_field_placeholder: action === 'support'
+            ? 'Опиши проблему...'
+            : 'Напиши свою идею...'
+        }
+      });
+    }
+
+    return;
+  }
+
+  const message = update.message;
+
+  if (
+    !message ||
+    !message.chat ||
+    message.chat.type !== 'private' ||
+    !message.from
+  ) {
+    return;
+  }
+
+  const chatId = message.chat.id;
+  const userId = message.from.id;
+
+  const text = String(
+    message.text || message.caption || ''
+  ).trim();
+
+  // Не обрабатываем сообщения владельца,
+  // отправленные в его собственный чат.
+  if (String(chatId) === String(TG_CHAT_ID)) {
+    return;
+  }
+
+  // Команда /start.
+  if (text === '/start' || text.startsWith('/start ')) {
+    userStates.delete(userId);
+
+    await botStart(
+      chatId,
+      message.from.first_name
+    );
+
+    return;
+  }
+
+  // Команда отмены.
+  if (text === '/cancel') {
+    userStates.delete(userId);
+
+    await telegramRequest('sendMessage', {
+      chat_id: chatId,
+      text: 'Действие отменено. Чтобы открыть меню, отправь /start.'
+    });
+
+    return;
+  }
+
+  const state = userStates.get(userId);
+
+  if (!state) {
+    await telegramRequest('sendMessage', {
+      chat_id: chatId,
+      text: 'Чтобы начать, нажми /start и выбери нужный раздел.'
+    });
+
+    return;
+  }
+
+  if (text.length < 3 || text.length > 2000) {
+    await telegramRequest('sendMessage', {
+      chat_id: chatId,
+      text: '⚠️ Сообщение должно содержать от 3 до 2000 символов. Попробуй ещё раз.'
+    });
+
+    return;
+  }
+
+  const kind = state === 'support'
+    ? '🛠 ОБРАЩЕНИЕ В ПОДДЕРЖКУ'
+    : '💡 ПРЕДЛОЖЕНИЕ ИДЕИ';
+
+  const username = message.from.username
+    ? '@' + message.from.username
+    : 'не указан';
+
+  const report =
+    kind + '\n\n' +
+    'Имя: ' + (message.from.first_name || 'не указано') + '\n' +
+    'Username: ' + username + '\n' +
+    'Telegram ID: ' + userId + '\n\n' +
+    text;
+
+  const sent = await sendTelegram(report);
+
+  if (!sent) {
+    await telegramRequest('sendMessage', {
+      chat_id: chatId,
+      text: '❌ Не удалось отправить сообщение. Попробуй немного позже.'
+    });
+
+    return;
+  }
+
+  userStates.delete(userId);
+
+  await telegramRequest('sendMessage', {
+    chat_id: chatId,
+    text:
+      '✅ <b>Спасибо за сообщение!</b>\n\n' +
+      'Твоё обращение отправлено и находится на проверке.\n\n' +
+      'Мы рассмотрим его. Спасибо, что помогаешь развивать NoX Friends! 🌟',
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [
+        [
+          {
+            text: '↩️ Вернуться в меню',
+            callback_data: 'back'
+          }
+        ]
+      ]
+    }
+  });
+}
+
+// ==========================================
+// SUPPORT RATE LIMIT
+// ==========================================
 
 const supportHits = new Map();
-
-// Avoid processing the same Telegram update twice
-const processedUpdates = new Set();
 
 function supportAllowed(ip) {
   const now = Date.now();
@@ -146,201 +482,11 @@ function supportAllowed(ip) {
 }
 
 // ==========================================
-// SEND TELEGRAM MESSAGE
-// ==========================================
-
-function sendTelegramTo(chatId, text) {
-  return new Promise(resolve => {
-    if (!TG_TOKEN || !chatId) {
-      console.error('Telegram configuration missing');
-      return resolve(false);
-    }
-
-    let url;
-
-    try {
-      url = new URL(
-        '/bot' + TG_TOKEN + '/sendMessage',
-        TG_API
-      );
-    } catch {
-      return resolve(false);
-    }
-
-    const body = JSON.stringify({
-      chat_id: String(chatId),
-      text: String(text).slice(0, 4000)
-    });
-
-    const lib = url.protocol === 'https:' ? https : http;
-
-    const request = lib.request(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body)
-      }
-    }, response => {
-      let data = '';
-
-      response.on('data', chunk => data += chunk);
-
-      response.on('end', () => {
-        try {
-          const result = JSON.parse(data);
-
-          if (!result.ok) {
-            console.error('Telegram API error:', result.description);
-          }
-
-          resolve(response.statusCode === 200 && result.ok === true);
-        } catch {
-          resolve(false);
-        }
-      });
-    });
-
-    request.on('error', error => {
-      console.error('Telegram request error:', error.message);
-      resolve(false);
-    });
-
-    request.setTimeout(10000, () => {
-      request.destroy();
-      resolve(false);
-    });
-
-    request.end(body);
-  });
-}
-
-function sendTelegram(text) {
-  return sendTelegramTo(TG_CHAT_ID, text);
-}
-
-// ==========================================
-// TELEGRAM WEBHOOK
-// ==========================================
-
-async function handleTelegramWebhook(req, res, body) {
-
-  // Check secret token
-  if (
-    !TG_WEBHOOK_SECRET ||
-    req.headers['x-telegram-bot-api-secret-token'] !== TG_WEBHOOK_SECRET
-  ) {
-    console.error('Webhook secret verification failed');
-
-    return send(res, 403, {
-      ok: false,
-      error: 'Invalid webhook secret'
-    });
-  }
-
-  // Check update ID
-  const updateId = body.update_id;
-
-  if (updateId !== undefined) {
-    if (processedUpdates.has(updateId)) {
-      return send(res, 200, { ok: true });
-    }
-  }
-
-  const message = body.message || body.edited_message;
-
-  if (!message || !message.chat) {
-    return send(res, 200, { ok: true });
-  }
-
-  // Only private chats
-  if (message.chat.type !== 'private') {
-    return send(res, 200, { ok: true });
-  }
-
-  // Ignore owner messages
-  if (String(message.chat.id) === String(TG_CHAT_ID)) {
-    return send(res, 200, { ok: true });
-  }
-
-  const user = message.from || {};
-
-  const name = [
-    user.first_name,
-    user.last_name
-  ].filter(Boolean).join(' ') || 'Без имени';
-
-  const username = user.username
-    ? '@' + user.username
-    : 'Не указан';
-
-  const messageText =
-    message.text ||
-    message.caption ||
-    '[Сообщение без текста]';
-
-  const notification =
-    '📩 НОВОЕ СООБЩЕНИЕ БОТУ NOX\n\n' +
-    '👤 Имя: ' + name + '\n' +
-    '🔗 Username: ' + username + '\n' +
-    '🆔 Telegram ID: ' + String(user.id || message.chat.id) +
-    '\n\n💬 Сообщение:\n' +
-    String(messageText).slice(0, 3500);
-
-  const delivered = await sendTelegram(notification);
-
-  if (!delivered) {
-    console.error('Could not forward Telegram message');
-
-    return send(res, 500, {
-      ok: false,
-      error: 'Forwarding failed'
-    });
-  }
-
-  if (updateId !== undefined) {
-    processedUpdates.add(updateId);
-
-    if (processedUpdates.size > 1000) {
-      const oldest = processedUpdates.values().next().value;
-      processedUpdates.delete(oldest);
-    }
-  }
-
-  console.log('Telegram message forwarded:', username);
-
-  return send(res, 200, { ok: true });
-}
-
-// ==========================================
 // HTTP SERVER
 // ==========================================
 
-const server = http.createServer(async (req, res) => {
-
+http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
-
-  // Webhook is processed before normal user authentication
-  // This is important: Telegram does not send X-Token.
-  if (
-    req.method === 'POST' &&
-    url.pathname === '/telegram-webhook'
-  ) {
-    const webhookBody = await readBody(req);
-
-    if (webhookBody.__tooLarge) {
-      return send(res, 413, { error: 'Request too large' });
-    }
-
-    try {
-      return await handleTelegramWebhook(req, res, webhookBody);
-    } catch (error) {
-      console.error('Webhook error:', error.message);
-
-      return send(res, 500, {
-        error: 'Webhook processing failed'
-      });
-    }
-  }
 
   const body = req.method === 'POST'
     ? await readBody(req)
@@ -352,22 +498,93 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  const me = nickByToken(req.headers['x-token']);
-
   try {
 
+    // --------------------------------------
     // HEALTH
-    if (req.method === 'GET' && url.pathname === '/health') {
+    // --------------------------------------
+
+    if (
+      req.method === 'GET' &&
+      url.pathname === '/health'
+    ) {
       return send(res, 200, {
         ok: true,
         server: 'NoX Friends',
-        telegram: Boolean(TG_TOKEN && TG_CHAT_ID)
+        telegram: Boolean(TG_TOKEN && TG_CHAT_ID),
+        webhookSecret: Boolean(TG_WEBHOOK_SECRET)
       });
     }
 
-    // REGISTER
-    if (req.method === 'POST' && url.pathname === '/register') {
+    // --------------------------------------
+    // TELEGRAM WEBHOOK
+    // ВАЖНО: находится до авторизации!
+    // --------------------------------------
 
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/telegram-webhook'
+    ) {
+      const suppliedSecret =
+        req.headers['x-telegram-bot-api-secret-token'];
+
+      if (
+        !TG_WEBHOOK_SECRET ||
+        suppliedSecret !== TG_WEBHOOK_SECRET
+      ) {
+        return send(res, 403, {
+          error: 'Forbidden'
+        });
+      }
+
+      // Защита от повторной обработки update.
+      if (Number.isInteger(body.update_id)) {
+        if (processedUpdates.has(body.update_id)) {
+          return send(res, 200, {
+            ok: true,
+            duplicate: true
+          });
+        }
+
+        processedUpdates.add(body.update_id);
+
+        if (processedUpdates.size > 2000) {
+          const oldest = processedUpdates.values().next().value;
+          processedUpdates.delete(oldest);
+        }
+      }
+
+      try {
+        await handleBotUpdate(body);
+
+        return send(res, 200, {
+          ok: true
+        });
+      } catch (err) {
+        console.error('Webhook error:', err);
+
+        return send(res, 500, {
+          error: 'Webhook handler error'
+        });
+      }
+    }
+
+    // --------------------------------------
+    // USER AUTH
+    // --------------------------------------
+
+    const me = nickByToken(
+      req.headers['x-token']
+    );
+
+    // --------------------------------------
+    // REGISTER
+    // --------------------------------------
+
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/register'
+    ) {
       if (!NICK.test(body.nick || '')) {
         return send(res, 400, {
           error: 'Ник: 3–16 символов, латиница, цифры или _'
@@ -402,45 +619,59 @@ const server = http.createServer(async (req, res) => {
 
       save();
 
-      return send(res, 200, { token });
+      return send(res, 200, {
+        token
+      });
     }
 
+    // --------------------------------------
     // LOGIN
-    if (req.method === 'POST' && url.pathname === '/login') {
+    // --------------------------------------
 
-      const u = db.users[body.nick];
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/login'
+    ) {
+      const user = db.users[body.nick];
 
       if (
-        !u ||
-        u.pass !== hashPass(String(body.password || ''), u.salt)
+        !user ||
+        user.pass !== hashPass(
+          String(body.password || ''),
+          user.salt
+        )
       ) {
         return send(res, 401, {
           error: 'Неверный ник или пароль'
         });
       }
 
-      u.token = crypto.randomBytes(24).toString('hex');
+      user.token = crypto.randomBytes(24).toString('hex');
 
       save();
 
       return send(res, 200, {
-        token: u.token
+        token: user.token
       });
     }
 
-    // GET SKIN
+    // --------------------------------------
+    // PUBLIC SKIN
+    // --------------------------------------
+
     if (
       req.method === 'GET' &&
       url.pathname.startsWith('/skin/')
     ) {
+      const skinNick = decodeURIComponent(
+        url.pathname.slice(6)
+      );
 
-      const skinNick = decodeURIComponent(url.pathname.slice(6));
-
-      const su = NICK.test(skinNick)
+      const skinUser = NICK.test(skinNick)
         ? db.users[skinNick]
         : null;
 
-      if (!su || !su.skin) {
+      if (!skinUser || !skinUser.skin) {
         return send(res, 404, {
           error: 'Нет скина'
         });
@@ -451,12 +682,19 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'public, max-age=300'
       });
 
-      return res.end(Buffer.from(su.skin, 'base64'));
+      return res.end(
+        Buffer.from(skinUser.skin, 'base64')
+      );
     }
 
-    // SUPPORT FROM LAUNCHER
-    if (req.method === 'POST' && url.pathname === '/support') {
+    // --------------------------------------
+    // LAUNCHER SUPPORT
+    // --------------------------------------
 
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/support'
+    ) {
       if (!supportAllowed(req.socket.remoteAddress)) {
         return send(res, 429, {
           error: 'Слишком много сообщений, подождите минуту'
@@ -474,18 +712,20 @@ const server = http.createServer(async (req, res) => {
       }
 
       const nick =
-        typeof body.nick === 'string' && NICK.test(body.nick)
+        typeof body.nick === 'string' &&
+        NICK.test(body.nick)
           ? body.nick
           : 'неизвестно';
 
-      const report = typeof body.report === 'string'
-        ? body.report.slice(0, 3000)
-        : '';
+      const report =
+        typeof body.report === 'string'
+          ? body.report.slice(0, 3000)
+          : '';
 
       const text =
-        '📩 Поддержка NoX\n' +
-        'Ник: ' + nick +
-        '\n\n' + msg +
+        'Поддержка NoX\n' +
+        'Ник: ' + nick + '\n\n' +
+        msg +
         (report ? '\n\n--- отчёт ---\n' + report : '');
 
       const ok = await sendTelegram(text);
@@ -497,19 +737,30 @@ const server = http.createServer(async (req, res) => {
           });
     }
 
-    // AUTHENTICATION
+    // --------------------------------------
+    // AUTH REQUIRED BELOW
+    // --------------------------------------
+
     if (!me) {
       return send(res, 401, {
         error: 'Нужен вход'
       });
     }
 
-    const u = ensureLists(db.users[me]);
+    const user = ensureLists(db.users[me]);
 
+    // --------------------------------------
     // UPLOAD SKIN
-    if (req.method === 'POST' && url.pathname === '/skin') {
+    // --------------------------------------
 
-      const buf = Buffer.from(String(body.png || ''), 'base64');
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/skin'
+    ) {
+      const buf = Buffer.from(
+        String(body.png || ''),
+        'base64'
+      );
 
       const pngSig = Buffer.from([
         0x89, 0x50, 0x4e, 0x47,
@@ -531,66 +782,89 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      u.skin = buf.toString('base64');
-      u.skinV = Date.now();
+      user.skin = buf.toString('base64');
+      user.skinV = Date.now();
 
       save();
 
       return send(res, 200, {
         ok: true,
-        skinV: u.skinV
+        skinV: user.skinV
       });
     }
 
+    // --------------------------------------
     // HEARTBEAT
-    if (req.method === 'POST' && url.pathname === '/heartbeat') {
+    // --------------------------------------
 
-      u.lastSeen = Date.now();
-      u.joinAddr = String(body.joinAddr || '').slice(0, 100);
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/heartbeat'
+    ) {
+      user.lastSeen = Date.now();
+
+      user.joinAddr = String(
+        body.joinAddr || ''
+      ).slice(0, 100);
 
       save();
 
-      return send(res, 200, { ok: true });
+      return send(res, 200, {
+        ok: true
+      });
     }
 
+    // --------------------------------------
     // FRIEND REQUEST
-    if (req.method === 'POST' && url.pathname === '/request') {
+    // --------------------------------------
 
-      const f = String(body.friend || '');
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/request'
+    ) {
+      const friend = String(body.friend || '');
 
-      if (f === me) {
+      if (friend === me) {
         return send(res, 400, {
           error: 'Нельзя добавить самого себя'
         });
       }
 
-      if (!db.users[f]) {
+      if (!db.users[friend]) {
         return send(res, 404, {
           error: 'Такого игрока нет'
         });
       }
 
-      const t = ensureLists(db.users[f]);
+      const target = ensureLists(
+        db.users[friend]
+      );
 
-      if (u.friends.includes(f)) {
+      if (user.friends.includes(friend)) {
         return send(res, 409, {
           error: 'Вы уже друзья'
         });
       }
 
-      if (u.outgoing.includes(f)) {
+      if (user.outgoing.includes(friend)) {
         return send(res, 409, {
           error: 'Запрос уже отправлен'
         });
       }
 
-      if (u.incoming.includes(f)) {
+      if (user.incoming.includes(friend)) {
+        user.incoming = without(
+          user.incoming,
+          friend
+        );
 
-        u.incoming = without(u.incoming, f);
-        t.outgoing = without(t.outgoing, me);
+        target.outgoing = without(
+          target.outgoing,
+          me
+        );
 
-        u.friends.push(f);
-        t.friends.push(me);
+        user.friends.push(friend);
+        target.friends.push(me);
 
         save();
 
@@ -599,8 +873,8 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      u.outgoing.push(f);
-      t.incoming.push(me);
+      user.outgoing.push(friend);
+      target.incoming.push(me);
 
       save();
 
@@ -609,133 +883,198 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // --------------------------------------
     // ACCEPT FRIEND
-    if (req.method === 'POST' && url.pathname === '/accept') {
+    // --------------------------------------
 
-      const f = String(body.friend || '');
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/accept'
+    ) {
+      const friend = String(body.friend || '');
 
-      if (!u.incoming.includes(f) || !db.users[f]) {
+      if (
+        !user.incoming.includes(friend) ||
+        !db.users[friend]
+      ) {
         return send(res, 404, {
           error: 'Такого запроса нет'
         });
       }
 
-      const t = ensureLists(db.users[f]);
+      const target = ensureLists(
+        db.users[friend]
+      );
 
-      u.incoming = without(u.incoming, f);
-      t.outgoing = without(t.outgoing, me);
+      user.incoming = without(
+        user.incoming,
+        friend
+      );
 
-      if (!u.friends.includes(f)) u.friends.push(f);
-      if (!t.friends.includes(me)) t.friends.push(me);
+      target.outgoing = without(
+        target.outgoing,
+        me
+      );
+
+      if (!user.friends.includes(friend)) {
+        user.friends.push(friend);
+      }
+
+      if (!target.friends.includes(me)) {
+        target.friends.push(me);
+      }
 
       save();
 
-      return send(res, 200, { ok: true });
+      return send(res, 200, {
+        ok: true
+      });
     }
 
+    // --------------------------------------
     // DECLINE FRIEND
-    if (req.method === 'POST' && url.pathname === '/decline') {
+    // --------------------------------------
 
-      const f = String(body.friend || '');
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/decline'
+    ) {
+      const friend = String(body.friend || '');
 
-      u.incoming = without(u.incoming, f);
+      user.incoming = without(
+        user.incoming,
+        friend
+      );
 
-      if (db.users[f]) {
-        ensureLists(db.users[f]).outgoing =
-          without(db.users[f].outgoing, me);
+      if (db.users[friend]) {
+        ensureLists(db.users[friend]).outgoing =
+          without(
+            ensureLists(db.users[friend]).outgoing,
+            me
+          );
       }
 
       save();
 
-      return send(res, 200, { ok: true });
+      return send(res, 200, {
+        ok: true
+      });
     }
 
-    // CANCEL FRIEND REQUEST
-    if (req.method === 'POST' && url.pathname === '/cancel') {
+    // --------------------------------------
+    // CANCEL REQUEST
+    // --------------------------------------
 
-      const f = String(body.friend || '');
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/cancel'
+    ) {
+      const friend = String(body.friend || '');
 
-      u.outgoing = without(u.outgoing, f);
+      user.outgoing = without(
+        user.outgoing,
+        friend
+      );
 
-      if (db.users[f]) {
-        ensureLists(db.users[f]).incoming =
-          without(db.users[f].incoming, me);
+      if (db.users[friend]) {
+        ensureLists(db.users[friend]).incoming =
+          without(
+            ensureLists(db.users[friend]).incoming,
+            me
+          );
       }
 
       save();
 
-      return send(res, 200, { ok: true });
+      return send(res, 200, {
+        ok: true
+      });
     }
 
+    // --------------------------------------
     // REMOVE FRIEND
-    if (req.method === 'POST' && url.pathname === '/remove') {
+    // --------------------------------------
 
-      const f = String(body.friend || '');
+    if (
+      req.method === 'POST' &&
+      url.pathname === '/remove'
+    ) {
+      const friend = String(body.friend || '');
 
-      u.friends = without(u.friends, f);
+      user.friends = without(
+        user.friends,
+        friend
+      );
 
-      if (db.users[f]) {
-        ensureLists(db.users[f]).friends =
-          without(db.users[f].friends, me);
+      if (db.users[friend]) {
+        ensureLists(db.users[friend]).friends =
+          without(
+            ensureLists(db.users[friend]).friends,
+            me
+          );
       }
 
       save();
 
-      return send(res, 200, { ok: true });
+      return send(res, 200, {
+        ok: true
+      });
     }
 
+    // --------------------------------------
     // FRIENDS LIST
-    if (req.method === 'GET' && url.pathname === '/friends') {
+    // --------------------------------------
 
+    if (
+      req.method === 'GET' &&
+      url.pathname === '/friends'
+    ) {
       const now = Date.now();
 
-      const friends = u.friends
-        .filter(n => db.users[n])
-        .map(n => {
+      const friends = user.friends
+        .filter(nick => db.users[nick])
+        .map(nick => {
+          const friend = db.users[nick];
 
-          const f = db.users[n];
-          const online = now - f.lastSeen < ONLINE_MS;
+          const online =
+            now - friend.lastSeen < ONLINE_MS;
 
           return {
-            nick: n,
+            nick,
             online,
-            joinAddr: online ? f.joinAddr : '',
-            skinV: f.skin ? f.skinV : 0
+            joinAddr: online ? friend.joinAddr : '',
+            skinV: friend.skin ? friend.skinV : 0
           };
         });
 
       return send(res, 200, {
         friends,
-        incoming: u.incoming.filter(n => db.users[n]),
-        outgoing: u.outgoing.filter(n => db.users[n])
+        incoming: user.incoming.filter(
+          nick => db.users[nick]
+        ),
+        outgoing: user.outgoing.filter(
+          nick => db.users[nick]
+        )
       });
     }
 
-    // UNKNOWN ROUTE
     return send(res, 404, {
       error: 'Нет такой страницы'
     });
 
-  } catch (error) {
-
-    console.error('Server error:', error);
+  } catch (err) {
+    console.error('Server error:', err);
 
     return send(res, 500, {
       error: 'Ошибка сервера'
     });
   }
 
-});
-
-// ==========================================
-// START SERVER
-// ==========================================
-
-server.listen(PORT, () => {
+}).listen(PORT, () => {
   console.log('=================================');
-  console.log('NoX Friends Server started');
-  console.log('Port:', PORT);
-  console.log('Telegram configured:', Boolean(TG_TOKEN && TG_CHAT_ID));
-  console.log('Webhook secret configured:', Boolean(TG_WEBHOOK_SECRET));
+  console.log('NoX Friends server listening on port ' + PORT);
+  console.log('Telegram configured: ' + Boolean(TG_TOKEN && TG_CHAT_ID));
+  console.log('Webhook secret configured: ' + Boolean(TG_WEBHOOK_SECRET));
+  console.log('Bot image configured: ' + Boolean(BOT_IMAGE));
   console.log('=================================');
 });
