@@ -122,7 +122,7 @@ http.createServer(async (req, res) => {
   const me = nickByToken(req.headers['x-token']);
   try {
     // health check for hosting (Render, etc.): answers 200 without a token
-    if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true });
+    if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, version: 'support-2', support: true });
 
     if (req.method === 'POST' && url.pathname === '/register') {
       if (!NICK.test(body.nick || '')) return send(res, 400, { error: 'Ник: 3–16 символов, латиница, цифры или _' });
